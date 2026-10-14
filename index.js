@@ -35,7 +35,14 @@ const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const GROQ_CHAT_MODEL = process.env.GROQ_CHAT_MODEL || 'llama-3.1-8b-instant';
 const GROQ_TRANSCRIPTION_MODEL = process.env.GROQ_TRANSCRIPTION_MODEL || 'whisper-large-v3-turbo';
+// Groq visão em set/2026: APENAS qwen/qwen3.6-27b e qwen/qwen3.8-27b suportam image_url
+// gpt-oss-20b/120b são texto puro e retornam vazio se mandar imagem -> causa "não retornou análise válida"
+// scout/maverick foram descontinuados mar/jul 2026
 const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || 'qwen/qwen3.6-27b';
+const GROQ_VISION_FALLBACKS = [
+  'qwen/qwen3.6-27b',
+  'qwen/qwen3.8-27b',
+];
 const DEFAULT_GEMINI_CHAT_URL = 'https://gemini.google.com/app';
 const GEMINI_CHAT_URL = (() => {
   try {
@@ -812,36 +819,78 @@ async function analyzeImageBuffer(buffer, mimeType) {
   }
 
   const base64 = buffer.toString('base64');
-  const data = await callGroq('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: GROQ_VISION_MODEL,
-      temperature: 0.1,
-      messages: [
-        {
-          role: 'system',
-          content: 'Você analisa imagens de simulação de consórcio para uma nota interna de CRM. Extraia somente informações visualmente legíveis e relevantes: administradora, crédito/carta, parcela, prazo, taxa/condições, lance de recurso próprio quando estiver explicitamente descrito e observações. Não invente valores. Não confunda lance embutido, lance fidelidade, parcela ou taxa com lance de recurso próprio. Responda em português, de forma factual e concisa.',
-        },
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: 'Analise esta imagem enviada na conversa e descreva apenas os dados de simulação de consórcio que puder ler.' },
-            { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64}` } },
-          ],
-        },
-      ],
-    }),
-  });
+  // Groq visão set/2026: só qwen/qwen3.6-27b e qwen/qwen3.8-27b suportam image_url
+  // https://console.groq.com/docs/vision - gpt-oss são texto puro e retornam vazio
+  const rawModels = [GROQ_VISION_MODEL, ...GROQ_VISION_FALLBACKS.filter(m => m !== GROQ_VISION_MODEL)];
+  const modelsToTry = [...new Set(rawModels)];
+  let lastError = null;
+  let lastRawResponse = '';
 
-  const analysis = data?.choices?.[0]?.message?.content?.trim();
-  if (!analysis) {
-    const error = new Error('A Groq não retornou uma análise válida para a imagem.');
-    error.statusCode = 502;
-    throw error;
+  const visionSystemPrompt = process.env.GROQ_VISION_PROMPT || 'Você analisa imagens de simulação de consórcio. Extraia APENAS dados visíveis na imagem, sem inventar. Retorne em formato curto e objetivo, sem explicar raciocínio, sem usar <think>. Formato:\nAdministradora: ...\nCrédito/Carta: ...\nParcela: ...\nPrazo: ...\nTaxa/Adesão/Condições: ...\nLance recurso próprio (SOMENTE se estiver escrito explicitamente como recurso próprio/dinheiro guardado): ... ou Não informado\nObservações: ...\nNão inclua raciocínio passo a passo, apenas o resultado final.';
+  const visionUserPrompt = process.env.GROQ_VISION_USER_PROMPT || 'Analise esta imagem de simulação de consórcio e extraia apenas os dados que conseguir ler. Retorne apenas o resultado final, sem <think>.';
+
+  for (const model of modelsToTry) {
+    if (model.includes('gpt-oss') || model.includes('llama-3.1') || model.includes('llama-3.3')) {
+      console.warn(`Pulando ${model} - modelo texto puro, não suporta visão (só qwen/qwen3.6-27b e qwen/qwen3.8-27b têm visão em set/2026)`);
+      continue;
+    }
+    try {
+      console.log(`Tentando análise de imagem com modelo: ${model}`);
+      const isQwen = model.includes('qwen');
+      const body = {
+        model,
+        temperature: 0.2,
+        max_completion_tokens: 900,
+        ...(isQwen ? { reasoning_format: 'hidden', reasoning_effort: 'default' } : { reasoning_format: 'hidden' }),
+        messages: [
+          { role: 'system', content: visionSystemPrompt },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: visionUserPrompt },
+              { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64}` } },
+            ],
+          },
+        ],
+      };
+      const data = await callGroq('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      lastRawResponse = JSON.stringify(data).slice(0, 2500);
+
+      let content = data?.choices?.[0]?.message?.content?.trim() || '';
+      if (!content) {
+        content = (data?.choices?.[0]?.message?.reasoning || '').trim();
+      }
+      content = content.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<\|channel\|>[\s\S]*?<\/\|channel\|>/gi, '').replace(/<\|[^|]+\|>/g, '').trim();
+
+      if (!content) {
+        console.warn(`Modelo ${model} retornou vazio. Resposta: ${lastRawResponse.slice(0, 500)}`);
+        lastError = new Error(`Modelo ${model} retornou resposta vazia`);
+        lastError.statusCode = 502;
+        continue;
+      }
+
+      console.log(`Sucesso com modelo de visão: ${model} -> ${content.slice(0, 80)}...`);
+      return content;
+    } catch (error) {
+      lastError = error;
+      const msg = String(error.message || '').toLowerCase();
+      const isModelError = msg.includes('does not exist') || msg.includes('decommissioned') || msg.includes('deprecated') || msg.includes('vision') || msg.includes('does not support') || msg.includes('image_url') || msg.includes('must be a string') || msg.includes('invalid') || error.statusCode === 400 || error.statusCode === 404 || error.statusCode === 502;
+      console.warn(`Modelo ${model} falhou: ${error.message}`);
+      if (!isModelError) throw error;
+    }
   }
-  return analysis;
+
+  const attempted = modelsToTry.join(', ');
+  const detail = lastRawResponse ? ` Última resposta: ${lastRawResponse.slice(0, 400)}` : '';
+  const err = new Error(lastError ? `${lastError.message} | Modelos tentados: ${attempted} | Use GROQ_VISION_MODEL=qwen/qwen3.6-27b (único com visão válido em set/2026).${detail}` : `Falha - nenhum modelo de visão retornou conteúdo. Tentados: ${attempted}.${detail}`);
+  err.statusCode = lastError?.statusCode || 502;
+  throw err;
 }
+
 
 async function analyzeStoredConversationImage(conversationId, messageId) {
   const entry = getImageEntry(conversationId, messageId);

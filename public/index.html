@@ -162,7 +162,7 @@
             <div class="extracted-actions">
               <button class="button secondary" type="button" id="btn-apply-json">Aplicar JSON nos campos</button>
             </div>
-            <p class="small">Fluxo: 1) Clique em "Copiar prompt JSON pro Gemini" 2) No Gemini, com o TXT anexado, cole o prompt 3) Copie o JSON que ele retornar e cole aqui 4) Clique em Aplicar.</p>
+            <p class="small">Fluxo: 1) Copiar prompt JSON pro Gemini 2) No Gemini, com TXT anexado, cole o prompt 3) Copie o JSON que ele retornar e cole aqui 4) Aplicar.</p>
           </div>
         </section>
 
@@ -233,8 +233,13 @@ REGRAS:
 
     async function request(url, options = {}) {
       const response = await fetch(url, { headers: { 'Content-Type': 'application/json', ...(options.headers || {}) }, ...options });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || 'Não foi possível concluir a solicitação.');
+      const raw = await response.text();
+      let data = {};
+      try { data = raw ? JSON.parse(raw) : {}; } catch { data = { error: raw.slice(0,800) }; }
+      if (!response.ok) {
+        console.error('API error', url, response.status, data);
+        throw new Error(data.error || `Erro HTTP ${response.status}: ${raw.slice(0,400)}`);
+      }
       return data;
     }
 
@@ -409,53 +414,35 @@ REGRAS:
       elements.entries.scrollTop = elements.entries.scrollHeight;
     }
 
-    // --- Extração local sem IA ---
     function extractLocalData(text) {
       const t = String(text || '');
       const result = { cpf: '', cnpj: '', renda: '', carta: '', parcela: '', lance: '', prazo: '', profissao: '' };
-
-      // CPF - prioriza com contexto CPF
       const cpfMatch = t.match(/CPF\D{0,20}(\d{3}\.?\d{3}\.?\d{3}-?\d{2})/i) || t.match(/\b(\d{3}\.\d{3}\.\d{3}-\d{2})\b/) || t.match(/\b(\d{11})\b/);
       if (cpfMatch) {
         const digits = cpfMatch[1].replace(/\D/g,'');
         if (digits.length === 11 && !/^(\d)\1+$/.test(digits)) result.cpf = cpfMatch[1];
       }
-
-      // CNPJ
       const cnpjMatch = t.match(/CNPJ\D{0,20}(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/i) || t.match(/\b(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2})\b/) || t.match(/\b(\d{14})\b/);
       if (cnpjMatch) {
         const digits = cnpjMatch[1].replace(/\D/g,'');
         if (digits.length === 14) result.cnpj = cnpjMatch[1];
       }
-
-      // Renda
       const rendaMatch = t.match(/renda\D{0,20}R?\$?\s*([\d\.\,]+)/i);
       if (rendaMatch) result.renda = 'R$ ' + rendaMatch[1];
-
-      // Carta / crédito
       const cartaMatch = t.match(/(?:carta|crédito|credito)\D{0,25}R?\$?\s*([\d\.\,]+)/i);
       if (cartaMatch) result.carta = 'R$ ' + cartaMatch[1];
-
-      // Parcela
       const parcelaMatch = t.match(/parcela\D{0,20}R?\$?\s*([\d\.\,]+)/i);
       if (parcelaMatch) result.parcela = 'R$ ' + parcelaMatch[1];
-
-      // Lance recurso próprio - procura "tenho", "guardado", "possuo"
       const lanceProprio = t.match(/(?:tenho|guardad[oa]|possuo|junt[ei])\D{0,30}R?\$?\s*([\d\.\,]+)/i) || t.match(/lance\D{0,10}(?:recurso próprio|próprio)\D{0,20}R?\$?\s*([\d\.\,]+)/i);
       if (lanceProprio) result.lance = 'R$ ' + lanceProprio[1];
       else {
         const lanceGen = t.match(/lance\D{0,20}R?\$?\s*([\d\.\,]+)/i);
         if (lanceGen && !/embutido|fidelidade/i.test(t.slice(lanceGen.index-20, lanceGen.index+20))) result.lance = 'R$ ' + lanceGen[1];
       }
-
-      // Prazo
       const prazoMatch = t.match(/(\d{2,4})\s*(?:meses|mês|mes|x|parcelas)/i);
       if (prazoMatch) result.prazo = prazoMatch[1] + ' meses';
-
-      // Profissão - lista curta
       const profMatch = t.match(/(?:sou|trabalho como|profissão)\D{0,20}(autônomo|CLT|empresário|aposentado|servidor|motorista|vendedor|professor|médico|enfermeiro|advogado|engenheiro)/i);
       if (profMatch) result.profissao = profMatch[1];
-
       return result;
     }
 
@@ -545,12 +532,21 @@ REGRAS:
 
     function exportConversationTxt() { downloadConversationTxt(); }
 
+    // Abre a URL somente em uma nova aba comum do navegador; nunca redirecione a página do painel.
+    // Não use 'noopener': com ele o window.open sempre retorna null (impossível saber se o pop-up
+    // foi bloqueado) e, desde o Chrome 139, a aba pode ser capturada pelo app do Gemini instalado.
+    // Sem 'noopener', o vínculo com o painel é cortado logo em seguida, por segurança.
+    function openInNewBrowserTab(url) {
+      const newTab = window.open(url, '_blank');
+      if (!newTab) return false;
+      try { newTab.opener = null; } catch { /* A nova aba pode já estar em outra origem. */ }
+      return true;
+    }
+
     async function prepareForGemini() {
       if (!state.selectedConversationId) return;
       const extracted = `Dados detectados localmente:\n- CPF: ${elements.fieldCpf.value || 'não detectado'}\n- CNPJ: ${elements.fieldCnpj.value || 'não detectado'}\n- Renda: ${elements.fieldRenda.value || 'não detectado'}\n- Carta: ${elements.fieldCarta.value || 'não detectado'}\n- Parcela: ${elements.fieldParcela.value || 'não detectado'}\n- Lance próprio: ${elements.fieldLance.value || 'não detectado'}\n- Prazo: ${elements.fieldPrazo.value || 'não detectado'}\n- Profissão: ${elements.fieldProfissao.value || 'não detectado'}\n\n`;
       const geminiPrompt = `${extracted}Analise o arquivo TXT que vou anexar. Ele contém o histórico de uma conversa de consórcio.\n\n${elements.instructions.value}`;
-
-      // Copia primeiro (precisa ser síncrono no clique pra não perder permissão)
       try {
         if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(geminiPrompt);
         else {
@@ -560,21 +556,11 @@ REGRAS:
           document.body.append(temporary); temporary.select(); document.execCommand('copy'); temporary.remove();
         }
       } catch {}
-
-      // Baixa TXT
       downloadConversationTxt();
-
-      // Redirecionamento automático - tenta nova aba, se bloqueado abre na mesma
-      elements.conversationInfo.textContent = 'TXT baixado e prompt copiado. Redirecionando para o Gemini...';
-      try {
-        const win = window.open(state.geminiChatUrl, '_blank', 'noopener');
-        if (!win || win.closed || typeof win.closed === 'undefined') {
-          // Popup bloqueado - redireciona na mesma aba após 800ms
-          setTimeout(() => { window.location.href = state.geminiChatUrl; }, 800);
-        }
-      } catch {
-        window.location.href = state.geminiChatUrl;
-      }
+      const geminiTabOpened = openInNewBrowserTab(state.geminiChatUrl);
+      elements.conversationInfo.textContent = geminiTabOpened
+        ? 'TXT baixado e prompt copiado. O Gemini foi aberto em uma nova aba: anexe o TXT e cole o prompt.'
+        : 'TXT baixado e prompt copiado. O navegador bloqueou a nova aba do Gemini: permita pop-ups deste painel ou abra o Gemini manualmente.';
     }
 
     function copyJsonPrompt() {
@@ -584,15 +570,11 @@ REGRAS:
           elements.conversationInfo.textContent = 'Prompt JSON copiado! Cole no Gemini (com o TXT anexado).';
         });
       } else {
-        promptCopyFallback(prompt);
+        const ta = document.createElement('textarea');
+        ta.value = prompt; ta.style.position='fixed'; ta.style.opacity='0';
+        document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove();
+        elements.conversationInfo.textContent = 'Prompt JSON copiado!';
       }
-    }
-
-    function promptCopyFallback(text) {
-      const ta = document.createElement('textarea');
-      ta.value = text; ta.style.position='fixed'; ta.style.opacity='0';
-      document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove();
-      elements.conversationInfo.textContent = 'Prompt JSON copiado!';
     }
 
     function copyExtractedAsText() {
@@ -606,7 +588,6 @@ REGRAS:
       try {
         const raw = elements.geminiJsonInput.value.trim();
         if (!raw) return alert('Cole o JSON do Gemini primeiro');
-        // Tenta extrair JSON mesmo se vier com ```json
         const cleaned = raw.replace(/```json|```/g,'').trim();
         const jsonStart = cleaned.indexOf('{');
         const jsonEnd = cleaned.lastIndexOf('}');
