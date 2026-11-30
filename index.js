@@ -9,6 +9,10 @@ const { execFile } = require('child_process');
 const express = require('express');
 const pino = require('pino');
 const QRCode = require('qrcode');
+const { classificarConversa, lerJsonlConfiavel } = require('./followup-analise');
+const { requisicaoLocal, requisicaoExtensao, lerModelos } = require('./followup-local');
+const { criarPareamento } = require('./followup-pareamento');
+const { temConteudoNaoTextual, chaveTelefone, chaveCelularPossivel } = require('./followup-midia');
 const makeWASocket = require('@whiskeysockets/baileys').default;
 const {
   Browsers,
@@ -24,6 +28,7 @@ const PORT = Number(process.env.PORT || 3000);
 const OPEN_BROWSER = process.env.OPEN_BROWSER !== 'false';
 const AUTH_DIR = path.resolve(process.env.AUTH_DIR || path.join(ROOT_DIR, 'auth'));
 const DATA_DIR = path.join(ROOT_DIR, 'data');
+const pareamentoFollowup = criarPareamento({ arquivo: path.join(DATA_DIR, 'followup-vinculo.json') });
 const CONVERSATIONS_DIR = path.join(DATA_DIR, 'conversations');
 const AUDIO_DIR = path.join(DATA_DIR, 'audio');
 const IMAGE_DIR = path.join(DATA_DIR, 'images');
@@ -1113,6 +1118,13 @@ async function processWhatsAppMessage(message) {
       image,
     });
   }
+
+  // Figurinhas, vídeos sem legenda, documentos, contatos e reações também podem
+  // representar resposta. Antes eram descartados e pareciam silêncio no follow-up.
+  if (!text && !audioContent && !imageContent && temConteudoNaoTextual(content)) {
+    appendConversationEntry({ jid, pushName, fromMe, sender, type: 'other',
+      text: '[Mensagem não textual]', timestamp, sourceMessageId });
+  }
 }
 
 async function transcribeStoredConversationAudio(conversationId, messageId) {
@@ -1711,6 +1723,8 @@ app.post('/api/whatsapp/reset', async (req, res, next) => {
       // A conexão pode já estar fechada.
     }
 
+    // Trocar ou refazer a sessão invalida vínculos com o WhatsApp anterior.
+    pareamentoFollowup.revogar();
     const clearData = req.body?.clearData === true;
     fs.rmSync(AUTH_DIR, { recursive: true, force: true });
     if (clearData) clearLocalConversationHistory();
@@ -1726,6 +1740,99 @@ app.post('/api/whatsapp/reset', async (req, res, next) => {
   } catch (error) {
     next(error);
   }
+});
+
+// Dados mínimos para revisão, nunca o texto das conversas.
+function analisarFollowup(modelos, telefones = null) {
+  const conversas = Object.values(loadConversationIndex().conversations).filter(c => !c.isGroup);
+  // Verifica TODAS as conversas, inclusive respondidas ou sem modelo reconhecido,
+  // para não vincular automaticamente dois históricos ao mesmo telefone.
+  const contagemTelefones = new Map();
+  const contagemCelulares = new Map();
+  for (const conversa of conversas) {
+    const telefone = chaveTelefone(toPublicConversation(conversa).phone);
+    if (telefone) contagemTelefones.set(telefone, (contagemTelefones.get(telefone) || 0) + 1);
+    const celular = chaveCelularPossivel(telefone);
+    if (celular) contagemCelulares.set(celular, (contagemCelulares.get(celular) || 0) + 1);
+  }
+  let alvoExato = null, alvoCelular = null;
+  if (telefones !== null) {
+    if (!Array.isArray(telefones) || telefones.length > 5000 || telefones.some(t => typeof t !== 'string' || !chaveTelefone(t))) throw new Error('Lista de telefones inválida ou maior que 5000.');
+    alvoExato = new Set(telefones.map(chaveTelefone));
+    alvoCelular = new Set(telefones.map(chaveCelularPossivel).filter(Boolean));
+  }
+  const resultados = [];
+  const contagem = { candidato: 0, revisar: 0, aguardar: 0, concluido: 0, respondeu: 0, ignorado: 0 };
+  for (const conversa of conversas) {
+    const fone = chaveTelefone(toPublicConversation(conversa).phone);
+    if (alvoExato && !alvoExato.has(fone) && !alvoCelular.has(chaveCelularPossivel(fone))) continue;
+    try {
+      const arquivo = getConversationFile(conversa.id);
+      if (!arquivo || !fs.existsSync(arquivo)) throw new Error('Histórico indisponível');
+      const entradas = lerJsonlConfiavel(fs.readFileSync(arquivo, 'utf8'));
+      const resultado = classificarConversa(entradas, modelos);
+      const ultima = entradas[entradas.length - 1];
+      const versao = ultima ? crypto.createHash('sha256').update(JSON.stringify([conversa.id, ultima.id, ultima.timestamp, ultima.fromMe, ultima.type])).digest('hex') : null;
+      contagem[resultado.estado]++;
+      if (['candidato', 'revisar', 'aguardar', 'concluido'].includes(resultado.estado)) {
+        const publico = toPublicConversation(conversa);
+        resultados.push({ id: publico.id, nome: publico.name, telefone: publico.phone, telefoneDuplicado: (contagemTelefones.get(chaveTelefone(publico.phone)) || 0) > 1 || (contagemCelulares.get(chaveCelularPossivel(publico.phone)) || 0) > 1, verificouVariantes: true, versao, ...resultado });
+      }
+    } catch {
+      contagem.revisar++;
+      const publico = toPublicConversation(conversa);
+      resultados.push({ id: publico.id, nome: publico.name, telefone: publico.phone, estado: 'revisar', motivo: 'Falha ao ler esta conversa; confira manualmente.' });
+    }
+  }
+  return { conectado: connection.status === 'connected', filtrado: telefones !== null, resultados, contagem };
+}
+
+// Apenas revisão local por ação explícita; não grava nem envia mensagens.
+app.post('/api/followup/analisar-local', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!requisicaoLocal(req, PORT)) return res.status(403).json({ error: 'Abra o painel neste computador pelo localhost.' });
+  try { return res.json(analisarFollowup(lerModelos(req.body?.codigo))); }
+  catch (e) { return res.status(400).json({ error: e.message }); }
+});
+
+// Código de uso único gerado pelo próprio dono no painel local, nunca no site.
+app.post('/api/followup/criar-pareamento', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!requisicaoLocal(req, PORT)) return res.sendStatus(403);
+  return res.json(pareamentoFollowup.criar());
+});
+app.post('/api/followup/revogar-pareamento', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!requisicaoLocal(req, PORT)) return res.sendStatus(403);
+  pareamentoFollowup.revogar();
+  return res.json({ ok: true });
+});
+app.post('/api/followup/parear-extensao', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!requisicaoExtensao(req, PORT)) return res.sendStatus(403);
+  const sessao = pareamentoFollowup.trocar(req.body?.codigo, req.body?.empresa, req.headers.origin);
+  if (!sessao) return res.status(403).json({ error: 'Código inválido, vencido ou já usado.' });
+  return res.json(sessao);
+});
+app.post('/api/followup/revogar-extensao', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!requisicaoExtensao(req, PORT)) return res.sendStatus(403);
+  const token = String(req.headers.authorization || '').replace(/^Bearer /, '');
+  if (!pareamentoFollowup.validar(token, req.body?.empresa, req.headers.origin)) return res.sendStatus(403);
+  pareamentoFollowup.revogar();
+  return res.json({ ok: true });
+});
+app.post('/api/followup/analisar-extensao', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!requisicaoExtensao(req, PORT)) return res.sendStatus(403);
+  const token = String(req.headers.authorization || '').replace(/^Bearer /, '');
+  if (!pareamentoFollowup.validar(token, req.body?.empresa, req.headers.origin)) return res.status(403).json({ error: 'Vínculo inválido ou vencido.' });
+  // Desconectado, não há como assegurar que não chegou resposta recente.
+  if (connection.status !== 'connected') return res.status(409).json({ error: 'WhatsApp desconectado; não é seguro conferir respostas recentes.' });
+  try {
+    if (!Array.isArray(req.body?.telefones)) throw new Error('Atualize a extensão e o Krever para a consulta por clientes.');
+    return res.json(analisarFollowup(lerModelos(req.body?.codigo), req.body.telefones));
+  } catch (e) { return res.status(400).json({ error: e.message }); }
 });
 
 app.get('/api/conversations', (req, res) => {

@@ -187,6 +187,22 @@ REGRAS:
       </main>
     </div>
 
+    <section class="card manual" aria-labelledby="followup-titulo">
+      <h2 id="followup-titulo">Revisão local de follow-up — etapa inicial</h2>
+      <p class="small">Cole o código de configuração exportado pelo Krever e analise neste computador. O resultado é apenas uma sugestão; o WhatsApp pode não fornecer todo o histórico. Nenhuma mensagem é enviada e nenhum agendamento é feito por esta tela.</p>
+      <div class="summary-actions">
+        <button class="button secondary" type="button" id="followup-parear">Gerar código para vincular ao Krever</button>
+        <button class="button secondary" type="button" id="followup-revogar">Desvincular</button>
+      </div>
+      <p class="small">O código inicial é de uso único e expira em 5 minutos. Depois de vincular, o acesso continua após reiniciar, até ser revogado. Não compartilhe o código; trocar a conta do WhatsApp desfaz o vínculo.</p>
+      <output id="followup-pareamento" aria-live="polite" style="display:block;word-break:break-all"></output>
+      <label for="followup-codigo">Código das cinco mensagens</label>
+      <textarea id="followup-codigo" rows="3" autocomplete="off" placeholder="Cole o código copiado das Configurações do Krever"></textarea>
+      <div class="summary-actions"><button class="button" type="button" id="followup-analisar">Analisar conversas locais</button></div>
+      <p class="small" id="followup-aviso" aria-live="polite">As conversas ficam neste computador; nada será enviado à IA.</p>
+      <div id="followup-resultados" aria-live="polite"></div>
+    </section>
+
     <section class="card manual">
       <h2>Resumo de texto avulso</h2>
       <p class="small">Use esta opção para testar a IA ou resumir uma conversa colada manualmente.</p>
@@ -760,6 +776,47 @@ REGRAS:
       } catch (error) { elements.connectionText.textContent = `Erro: ${error.message}`; }
       finally { setButtonLoading(button, false); }
     }
+
+    document.getElementById('followup-parear').addEventListener('click', async () => {
+      const saida = document.getElementById('followup-pareamento');
+      try {
+        const r = await request('/api/followup/criar-pareamento', { method: 'POST', body: '{}' });
+        saida.textContent = `Código de uso único: ${r.codigo}`;
+      } catch (e) { saida.textContent = `Não foi possível gerar o código: ${e.message}`; }
+    });
+    document.getElementById('followup-revogar').addEventListener('click', async () => {
+      const saida = document.getElementById('followup-pareamento');
+      try {
+        await request('/api/followup/revogar-pareamento', { method: 'POST', body: '{}' });
+        saida.textContent = 'Vínculo revogado.';
+      } catch (e) { saida.textContent = `Não foi possível desvincular: ${e.message}`; }
+    });
+
+    document.getElementById('followup-analisar').addEventListener('click', async () => {
+      const button = document.getElementById('followup-analisar');
+      const aviso = document.getElementById('followup-aviso');
+      const lista = document.getElementById('followup-resultados');
+      const codigo = document.getElementById('followup-codigo').value.trim();
+      lista.replaceChildren();
+      if (!codigo) { aviso.textContent = 'Cole o código de configuração do Krever.'; return; }
+      setButtonLoading(button, true, 'Analisando…');
+      try {
+        const resposta = await request('/api/followup/analisar-local', { method: 'POST', body: JSON.stringify({ codigo }) });
+        aviso.textContent = `${resposta.contagem.candidato} candidato(s), ${resposta.contagem.revisar} para revisão e ${resposta.contagem.aguardar} aguardando. ` +
+          (resposta.conectado ? '' : 'WhatsApp desconectado: o histórico pode estar desatualizado. ') +
+          'Confira o histórico completo antes de enviar; esta etapa ainda não integra o Krever nem agenda na Porto.';
+        for (const item of resposta.resultados) {
+          const linha = document.createElement('div'); linha.style.cssText = 'padding:10px 0;border-bottom:1px solid #e2e8f0';
+          const texto = document.createElement('span');
+          const etapa = item.proximaEtapa ? ` · próxima mensagem: dia ${item.proximaEtapa}` : '';
+          texto.textContent = `${item.nome || 'Cliente'}${item.telefone ? ` · ${item.telefone}` : ''} · ${item.estado}${etapa} · ${item.motivo}`;
+          const abrir = document.createElement('button'); abrir.type = 'button'; abrir.className = 'button secondary'; abrir.textContent = 'Conferir conversa';
+          abrir.addEventListener('click', () => { loadConversation(item.id); document.getElementById('entries').scrollIntoView({behavior:'smooth'}); });
+          linha.append(texto, document.createTextNode(' '), abrir); lista.append(linha);
+        }
+      } catch (error) { aviso.textContent = `Não foi possível analisar: ${error.message}`; }
+      finally { setButtonLoading(button, false); }
+    });
 
     elements.resetButton.addEventListener('click', () => resetWhatsApp(false));
     elements.newAccountButton.addEventListener('click', () => resetWhatsApp(true));
